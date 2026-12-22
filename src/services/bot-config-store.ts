@@ -1,5 +1,5 @@
 import { isAbsolute, win32 } from 'node:path';
-import { DEFAULT_MODEL_VALUE_PATTERN, limitModelOptions, normalizeCustomModels } from '../core/model-value-pattern.js';
+import { DEFAULT_MODEL_VALUE_PATTERN, MODEL_SLUG_PATTERN, limitModelOptions, normalizeCustomModels } from '../core/model-value-pattern.js';
 import { normalizeOwnerGroupFollowConfig, notifyOwnerGroupFollowChanged } from './owner-group-follow-policy.js';
 import { botAcceptsLaunchModel } from '../core/launch-model-capability.js';
 import { parseGroupCreationDefaults } from './group-creation-options.js';
@@ -228,6 +228,8 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'pinStreamingCard', configKey: 'pinStreamingCard', kind: 'boolean', effect: 'immediate', clearable: false, hint: '置顶当前公开实时卡片 on|off（失败不影响会话）' },
   { key: 'cotEnabled', configKey: 'cotEnabled', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '思考过程消息 on|off（默认 on）：turn 进行中把模型思考过程以飞书原生 CoT 消息（message_cot）流式展示（客户端需 PC ≥7.70 / 移动端 ≥7.74；支持 claude-code / codex / traex / pi 等适配器）。动态单卡中控制卡内执行过程，默认模式中控制原生 CoT；单个群可用 /cot off 关闭' },
   { key: 'cotShowThinking', configKey: 'cotShowThinking', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: 'CoT 过程消息是否显示内部 thinking 思考段落 on|off（默认 on）：off 时隐藏模型内部 thinking，保留工具调用/结果与中间旁白，且整轮仅有 thinking 时不创建空 CoT 气泡；对原生 CoT 与动态单卡均立即生效' },
+  { key: 'cotTranslate', configKey: 'cotTranslate', kind: 'boolean', effect: 'immediate', clearable: false, hint: '原生思考面板英文转中文进度摘要 on|off（默认 off）：使用机器人自身 CLI（支持 claude-code / antigravity）在零工具隔离进程中把英文思考与旁白译成简体中文，不改工具名与结果展示，立即生效' },
+  { key: 'cotTranslateModel', configKey: 'cotTranslateModel', kind: 'string', effect: 'immediate', clearable: true, maxLen: 128, hint: '思考翻译专用模型名（默认沿用机器人模型）；unset 回默认' },
   { key: 'thinkingCardToolResult', configKey: 'thinkingCardToolResult', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '思考气泡是否贴工具输出 on|off（默认 on）：off 时气泡只保留思考段落与工具节点标题（工具名 · 命令/路径），不再附带命令输出/文件内容代码块，与 Claude Code 自身界面一致' },
   { key: 'settledReplyCardProcess', configKey: 'settledReplyCardProcess', kind: 'enum', effect: 'immediate', clearable: true, enumValues: ['keep', 'strip', 'recall'], enumDefault: 'keep', hint: '动态单卡正常结束后的执行过程 keep|strip|recall（默认 keep）：strip=延迟后去掉卡里的执行过程区，只留答复和页脚；recall=延迟后撤回整张卡，仅当答复已作为独立消息发出或本轮无需回复，否则退化为 strip；失败、等待输入、带待操作按钮的卡不动；延迟见 settledReplyCardProcessDelayMs（默认 10 分钟），要整张撤回的卡用 settledReplyCardRecallDelayMs（默认 10 秒）；仅 replyCardMode=unified 生效' },
   { key: 'settledReplyCardProcessDelayMs', configKey: 'settledReplyCardProcessDelayMs', kind: 'number', effect: 'immediate', clearable: true, min: 0, max: MAX_SETTLED_REPLY_CARD_PROCESS_DELAY_MS, hint: '轮次结束后多久处理执行过程（毫秒，0–7 天，默认 600000 即 10 分钟）；只对 settledReplyCardProcess 为 strip/recall 时有效；unset 回默认' },
@@ -1672,7 +1674,7 @@ export type CoerceResult =
   | { ok: true; value: unknown }
   // A few reasons carry detail (e.g. which keys were rejected), so this is a
   // union of literals plus those prefixed forms rather than a closed literal set.
-  | { ok: false; reason: 'invalid_bool' | 'invalid_enum' | 'invalid_cli' | 'invalid_dir' | 'invalid_number' | 'invalid_json' | 'invalid_env' | 'reserved_env' | 'empty' | 'too_long' | `invalid_mojo_config: ${string}` | `invalid_herdr_config: ${string}` | `invalid_remote_runner_config: ${string}` | `invalid_trigger_user_auth: ${string}` | `invalid_external_actor_authorization: ${string}` | `invalid_no_progress_notify: ${string}` | `invalid_execution_concurrency: ${string}` | `invalid_prompt_cache: ${string}` | `invalid_bot_loop_breaker: ${string}` | `invalid_provider_recovery: ${string}` | `invalid_idle_auto_compact: ${string}` | `invalid_auto_compact: ${string}` | `invalid_steward: ${string}` | `invalid_task_routing: ${string}` | `invalid_super_agent: ${string}` | `invalid_feedback_presentation: ${string}` | `invalid_streaming_card_command_buttons: ${string}` | 'invalid_claude_advisor_button_model' | 'invalid_open_api_base_url' | 'invalid_idle_spin_suspend' };
+  | { ok: false; reason: 'invalid_bool' | 'invalid_enum' | 'invalid_cli' | 'invalid_dir' | 'invalid_number' | 'invalid_json' | 'invalid_env' | 'reserved_env' | 'empty' | 'too_long' | `invalid_mojo_config: ${string}` | `invalid_herdr_config: ${string}` | `invalid_remote_runner_config: ${string}` | `invalid_trigger_user_auth: ${string}` | `invalid_external_actor_authorization: ${string}` | `invalid_no_progress_notify: ${string}` | `invalid_execution_concurrency: ${string}` | `invalid_prompt_cache: ${string}` | `invalid_bot_loop_breaker: ${string}` | `invalid_provider_recovery: ${string}` | `invalid_idle_auto_compact: ${string}` | `invalid_auto_compact: ${string}` | `invalid_steward: ${string}` | `invalid_task_routing: ${string}` | `invalid_super_agent: ${string}` | `invalid_feedback_presentation: ${string}` | `invalid_streaming_card_command_buttons: ${string}` | 'invalid_claude_advisor_button_model' | 'invalid_model' | 'invalid_open_api_base_url' | 'invalid_idle_spin_suspend' };
 
 /** herdr 块全部可写字段；与 normalizeHerdrBackendConfig 接受的键必须一致（有 parity 测试）。 */
 export const HERDR_FIELD_NAMES = ['sessionName', 'placement', 'workspace', 'tab', 'splitDirection', 'chatTypes'] as const;
@@ -1759,6 +1761,9 @@ export function coerceConfigValue(spec: ConfigFieldSpec, raw: unknown): CoerceRe
   if (spec.configKey === 'claudeAdvisorButtonModel') {
     const model = normalizeClaudeAdvisorButtonModel(s);
     return model ? { ok: true, value: model } : { ok: false, reason: 'invalid_claude_advisor_button_model' };
+  }
+  if (spec.configKey === 'cotTranslateModel') {
+    return MODEL_SLUG_PATTERN.test(s) ? { ok: true, value: s } : { ok: false, reason: 'invalid_model' };
   }
   if (spec.configKey === 'env') {
     // JSON object, `{"env":{...}}` settings snippet, or dotenv/shell lines (see

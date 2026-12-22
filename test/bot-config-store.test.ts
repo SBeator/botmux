@@ -2234,6 +2234,32 @@ describe('bot-config store', () => {
     expect(registry.getBot('app_default').config.claudeAdvisorButtonModel).toBeUndefined();
   });
 
+  it('cotTranslate & cotTranslateModel: /botconfig toggles translation and validates model slug', async () => {
+    const { registry, store } = await loaded();
+    const toggleSpec = store.findConfigField('cotTranslate')!;
+    const modelSpec = store.findConfigField('cotTranslateModel')!;
+
+    const on = await store.applyConfigField('app_default', toggleSpec, true);
+    expect(on).toMatchObject({ ok: true, oldText: 'off', newText: 'on' });
+    expect(readConfig().cotTranslate).toBe(true);
+    expect(registry.getBot('app_default').config.cotTranslate).toBe(true);
+
+    expect(store.coerceConfigValue(modelSpec, '--help')).toMatchObject({ ok: false, reason: 'invalid_model' });
+    const parsedModel = store.coerceConfigValue(modelSpec, ' deepseek-v4.1-flash-1214 ');
+    expect(parsedModel).toEqual({ ok: true, value: 'deepseek-v4.1-flash-1214' });
+    const setModel = await store.applyConfigField('app_default', modelSpec, (parsedModel as { value: unknown }).value);
+    expect(setModel.ok).toBe(true);
+    expect(readConfig().cotTranslateModel).toBe('deepseek-v4.1-flash-1214');
+    expect(registry.getBot('app_default').config.cotTranslateModel).toBe('deepseek-v4.1-flash-1214');
+
+    const clearedModel = await store.applyConfigField('app_default', modelSpec, null);
+    expect(clearedModel.ok).toBe(true);
+    expect(readConfig().cotTranslateModel).toBeUndefined();
+    const off = await store.applyConfigField('app_default', toggleSpec, false);
+    expect(off).toMatchObject({ ok: true, oldText: 'on', newText: 'off' });
+    expect(readConfig().cotTranslate).toBeUndefined();
+  });
+
   it('streamingCardCommandButtons: /botconfig refuses a bad list and writes a good one to disk and the live bot', async () => {
     const { registry, store } = await loaded();
     const spec = store.findConfigField('streamingCardCommandButtons')!;

@@ -78,52 +78,68 @@ beforeEach(() => {
   rmSync(join(dataDir, 'roles'), { recursive: true, force: true });
 });
 
-vi.mock('../src/services/antigravity-progress-zh.js', async importOriginal => ({
-  ...await importOriginal<typeof import('../src/services/antigravity-progress-zh.js')>(),
-  translateAntigravityProgress: vi.fn(),
+vi.mock('../src/services/cot-progress-zh.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../src/services/cot-progress-zh.js')>(),
+  translateCotProgress: vi.fn(),
 }));
 vi.mock('../src/services/session-group-title.js', async importOriginal => ({
   ...await importOriginal<typeof import('../src/services/session-group-title.js')>(),
   oneShotTitleAllowed: vi.fn(() => true),
 }));
-import { translateAntigravityProgress } from '../src/services/antigravity-progress-zh.js';
+import { translateCotProgress } from '../src/services/cot-progress-zh.js';
 
-describe('Antigravity progress in Simplified Chinese', () => {
-  function enable() {
+describe('CoT progress translation to Simplified Chinese', () => {
+  function enable(cliId = 'claude-code', extra: Record<string, unknown> = {}) {
     vi.mocked(getBot).mockReturnValue({ config: {
-      cotEnabled: true, antigravityCotChinese: true, cliId: 'antigravity',
+      cotEnabled: true, cotTranslate: true, cliId, ...extra,
     } } as any);
-    vi.mocked(translateAntigravityProgress).mockReset();
+    vi.mocked(translateCotProgress).mockReset();
   }
 
   it.each([
-    { cliId: 'codex', antigravityCotChinese: true },
-    { cliId: 'antigravity', antigravityCotChinese: false },
+    { cliId: 'codex', cotTranslate: true },
+    { cliId: 'antigravity', cotTranslate: false },
+    { cliId: 'claude-code', cotTranslate: false },
   ])('keeps the default renderer for %o', async config => {
     enable();
     Object.assign(getBot('app1').config, config);
     const ds = makeDs();
     handleCotThinkingUpdate(ds, upd([think('Checking the files.'), say('Here is the update.')]));
     await flush();
-    expect(translateAntigravityProgress).not.toHaveBeenCalled();
+    expect(translateCotProgress).not.toHaveBeenCalled();
     expect(pushedEvents().filter(e => e.type.endsWith('_CONTENT')).map(e => e.content.delta))
       .toEqual(['Checking the files.', 'Here is the update.']);
   });
 
+  it('supports claude-code bots running DeepSeek models via their own CLI and model', async () => {
+    enable('claude-code', { model: 'deepseek-v4.1-flash-1214', cliConfigDir: '/tmp/custom-claude' });
+    vi.mocked(translateCotProgress).mockResolvedValue('大探长确认修复生效并开始回归，无需额外回复。');
+    const source = '大探长 confirms the fix worked and started the full regression. Should I reply? I will stay silent.';
+    const ds = makeDs({ session: { status: 'active', backendType: 'tmux', cliId: 'claude-code' } });
+    handleCotThinkingUpdate(ds, upd([think(source)]));
+    await flush();
+    expect(translateCotProgress).toHaveBeenCalledWith('claude-code', [source], expect.objectContaining({
+      model: 'deepseek-v4.1-flash-1214',
+      cliConfigDir: '/tmp/custom-claude',
+    }));
+    expect(pushedEvents().find(e => e.type === 'REASONING_MESSAGE_CONTENT')?.content.delta)
+      .toBe('大探长确认修复生效并开始回归，无需额外回复。');
+  });
+
   it('does not send hidden thinking for translation or fold the visible narration', async () => {
-    enable();
+    enable('antigravity');
     getBot('app1').config.cotShowThinking = false;
     handleCotThinkingUpdate(makeDs(), upd([think('Checking the draft.'), say('正在检查。')]));
     await flush();
-    expect(translateAntigravityProgress).not.toHaveBeenCalled();
+    expect(translateCotProgress).not.toHaveBeenCalled();
     expect(pushedEvents().some(e => e.type.startsWith('REASONING'))).toBe(false);
     expect(pushedEvents().find(e => e.type === 'TEXT_MESSAGE_CONTENT')?.content.delta).toBe('正在检查。');
   });
 
   it('drops a pending summary when thinking is hidden mid-turn', async () => {
-    enable();
+    enable('antigravity');
     let finish!: (text: string) => void;
-    vi.mocked(translateAntigravityProgress).mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    vi.mocked(translateCotProgress).mockImplementation(() => new Promise(resolve => { finish = resolve; }));
     const ds = makeDs();
     handleCotThinkingUpdate(ds, upd([think('Checking the draft.')]));
     await flush();
@@ -137,22 +153,22 @@ describe('Antigravity progress in Simplified Chinese', () => {
   });
 
   it('limits translation to the last three eligible paragraphs and skips isolated sessions', async () => {
-    enable();
+    enable('antigravity');
     const entries = [think('One'), think('Two'), say('Three'), say('Four'), think('https://example.org')];
     handleCotThinkingUpdate(makeDs({ session: { sandbox: 'scratch' } }), upd(entries));
     await flush();
-    expect(translateAntigravityProgress).not.toHaveBeenCalled();
-    vi.mocked(translateAntigravityProgress).mockResolvedValue(undefined);
+    expect(translateCotProgress).not.toHaveBeenCalled();
+    vi.mocked(translateCotProgress).mockResolvedValue(undefined);
     handleCotThinkingUpdate(makeDs(), upd(entries));
     await flush();
-    expect(translateAntigravityProgress).toHaveBeenCalledWith(['Two', 'Three', 'Four'], expect.anything());
+    expect(translateCotProgress).toHaveBeenCalledWith('antigravity', ['Two', 'Three', 'Four'], expect.anything());
     expect(pushedEvents().some(e => e.type.endsWith('_CONTENT'))).toBe(false);
   });
 
-  it('anchors tools and translated content to the same opening reasoning message', async () => {
-    enable();
+  it('preserves tool names, args, and results while anchoring tools and translated thinking to the opening reasoning node', async () => {
+    enable('antigravity');
     let finish!: (text: string) => void;
-    vi.mocked(translateAntigravityProgress).mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    vi.mocked(translateCotProgress).mockImplementation(() => new Promise(resolve => { finish = resolve; }));
     const ds = makeDs();
     const source = 'Checking the book layout and the original character design.';
     handleCotThinkingUpdate(ds, upd([
@@ -162,9 +178,14 @@ describe('Antigravity progress in Simplified Chinese', () => {
       { kind: 'tool_result', id: 'read', result: 'Raw tool result' },
     ]));
     await flush();
-    expect(translateAntigravityProgress).toHaveBeenCalledWith([source], expect.anything());
-    expect(pushedEvents().some(e => e.type === 'TOOL_CALL_RESULT')).toBe(true);
-    expect(JSON.stringify(pushedEvents())).not.toMatch(/Checking the book|exampleSecretValue|draft.md|Raw tool result/);
+    expect(translateCotProgress).toHaveBeenCalledWith('antigravity', [source], expect.anything());
+    const toolStart = pushedEvents().find(e => e.type === 'TOOL_CALL_START');
+    expect(toolStart?.content.toolCallName).toBe('read_file');
+    expect(toolStart?.content.title).toContain('draft.md');
+    expect(pushedEvents().some(e => e.type === 'TOOL_CALL_ARGS')).toBe(true);
+    const toolResult = pushedEvents().find(e => e.type === 'TOOL_CALL_RESULT');
+    expect(toolResult?.content.content).toContain('Raw tool result');
+    expect(JSON.stringify(pushedEvents())).not.toMatch(/Checking the book|exampleSecretValue/);
     expect(pushedEvents().filter(e => e.type === 'REASONING_MESSAGE_CONTENT')).toEqual([]);
     finish('正在检查绘本排版与角色设计。');
     await flush();
@@ -175,7 +196,7 @@ describe('Antigravity progress in Simplified Chinese', () => {
     expect(messageId).toBeTruthy();
     expect(events.map(e => e.type)).toEqual([
       'RUN_STARTED', 'REASONING_START', 'REASONING_MESSAGE_START',
-      'TOOL_CALL_START', 'TOOL_CALL_END', 'TOOL_CALL_RESULT', 'REASONING_MESSAGE_CONTENT',
+      'TOOL_CALL_START', 'TOOL_CALL_ARGS', 'TOOL_CALL_END', 'TOOL_CALL_RESULT', 'REASONING_MESSAGE_CONTENT',
       'REASONING_MESSAGE_END', 'REASONING_END', 'RUN_FINISHED',
     ]);
     expect(events.filter(e => e.type.startsWith('REASONING')).map(e => e.content.messageId)).toEqual(Array(5).fill(messageId));
@@ -184,56 +205,100 @@ describe('Antigravity progress in Simplified Chinese', () => {
   });
 
   it('bounds long progress after checking the entire original for sensitive text', async () => {
-    enable();
+    enable('antigravity');
     const prefix = 'R'.repeat(1599);
     const long = `${prefix}📚 Following progress from the original turn.`;
     const sensitive = `${'C'.repeat(1620)} token=exampleSecretValue`;
-    vi.mocked(translateAntigravityProgress).mockResolvedValue('正在核对活动安排。');
+    vi.mocked(translateCotProgress).mockResolvedValue('正在核对活动安排。');
     const ds = makeDs();
     handleCotThinkingUpdate(ds, upd([think(long), think(sensitive)]));
     await flush();
-    expect(translateAntigravityProgress).toHaveBeenCalledWith([prefix], expect.anything());
+    expect(translateCotProgress).toHaveBeenCalledWith('antigravity', [prefix], expect.anything());
     expect(JSON.stringify(pushedEvents())).not.toMatch(/Following progress|exampleSecretValue/);
     expect(pushedEvents().some(e => e.content.delta === '正在核对活动安排。')).toBe(true);
   });
 
   it('uses the dedicated translation executable and model without changing interactive settings', async () => {
-    enable();
-    Object.assign(getBot('app1').config, {
+    enable('antigravity', {
       cliPathOverride: '/opt/agy-manager', model: 'gemini-4-neon-high',
-      antigravityCotCliPath: '/opt/agy/current/agy', antigravityCotModel: 'gemini-4-neon-low',
+      cotTranslateCliPath: '/opt/agy/current/agy', cotTranslateModel: 'gemini-4-neon-low',
     });
     const source = 'Checking the group schedule.';
     const ds = makeDs();
     handleCotThinkingUpdate(ds, upd([think(source)]));
     await flush();
-    expect(translateAntigravityProgress).toHaveBeenCalledWith([source], expect.objectContaining({
+    expect(translateCotProgress).toHaveBeenCalledWith('antigravity', [source], expect.objectContaining({
       executable: '/opt/agy/current/agy', model: 'gemini-4-neon-low',
     }));
   });
 
-  it('closes the task without waiting and discards a late translation', async () => {
-    enable();
+  it('allows a fast 1-step completed turn to land its initial translation before closing', async () => {
+    enable('claude-code', { model: 'deepseek-v4.1-flash-1214' });
     let finish!: (text: string) => void;
-    vi.mocked(translateAntigravityProgress).mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    vi.mocked(translateCotProgress).mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    const ds = makeDs();
+    handleCotThinkingUpdate(ds, upd([think('大探长 confirms the fix worked and started full regression.')]));
+    await flush();
+    const options = vi.mocked(translateCotProgress).mock.calls[0][2];
+    finalizeCotMessage(ds, 'om_turn1', 'completed');
+    await flush();
+    // Still within grace window so the initial translation is not aborted mid-flight.
+    expect(options.signal.aborted).toBe(false);
+    expect(pushedEvents().some(e => e.type === 'RUN_FINISHED')).toBe(false);
+    finish('大探长确认修复生效并已启动全量回归。');
+    await flush();
+    expect(pushedEvents().map(e => e.type)).toEqual([
+      'RUN_STARTED', 'REASONING_START', 'REASONING_MESSAGE_START',
+      'REASONING_MESSAGE_CONTENT', 'REASONING_MESSAGE_END', 'REASONING_END', 'RUN_FINISHED',
+    ]);
+    expect(pushedEvents().find(e => e.type === 'REASONING_MESSAGE_CONTENT')?.content.delta)
+      .toBe('大探长确认修复生效并已启动全量回归。');
+  });
+
+  it('closes immediately on cancelled turn and discards any late translation', async () => {
+    enable('antigravity');
+    let finish!: (text: string) => void;
+    vi.mocked(translateCotProgress).mockImplementation(() => new Promise(resolve => { finish = resolve; }));
     const ds = makeDs();
     handleCotThinkingUpdate(ds, upd([think('Checking the draft layout.')]));
     await flush();
-    const options = vi.mocked(translateAntigravityProgress).mock.calls[0][1];
-    finalizeCotMessage(ds, 'om_turn1', 'completed');
+    const options = vi.mocked(translateCotProgress).mock.calls[0][2];
+    finalizeCotMessage(ds, 'om_turn1', 'cancelled');
     await flush();
     expect(options.signal.aborted).toBe(true);
     expect(pushedEvents().map(e => e.type)).toEqual([
       'RUN_STARTED', 'REASONING_START', 'REASONING_MESSAGE_START',
-      'REASONING_MESSAGE_END', 'REASONING_END', 'RUN_FINISHED',
+      'REASONING_MESSAGE_END', 'REASONING_END',
     ]);
     finish('这一段已经过时。');
     await flush();
     expect(pushedEvents().some(e => e.content.delta === '这一段已经过时。')).toBe(false);
   });
 
+  it('closes immediately without waiting for a second translation once Chinese text is already shown', async () => {
+    enable('claude-code');
+    let secondFinish!: (text: string) => void;
+    vi.mocked(translateCotProgress)
+      .mockResolvedValueOnce('正在读取配置。')
+      .mockImplementationOnce(() => new Promise(resolve => { secondFinish = resolve; }));
+    const ds = makeDs();
+    handleCotThinkingUpdate(ds, upd([think('Reading config file now.')]));
+    await flush();
+    expect(pushedEvents().some(e => e.content.delta === '正在读取配置。')).toBe(true);
+    handleCotThinkingUpdate(ds, upd([think('Reading config file now.'), think('Double checking edge cases in detail.')]));
+    await flush();
+    const secondOpts = vi.mocked(translateCotProgress).mock.calls[1][2];
+    finalizeCotMessage(ds, 'om_turn1', 'completed');
+    await flush();
+    expect(secondOpts.signal.aborted).toBe(true);
+    expect(pushedEvents().at(-1)?.type).toBe('RUN_FINISHED');
+    secondFinish('迟到的第二段。');
+    await flush();
+    expect(pushedEvents().some(e => e.content.delta === '迟到的第二段。')).toBe(false);
+  });
+
   it('resumes the existing reasoning message without a repeated start', async () => {
-    enable();
+    enable('antigravity');
     const session = { status: 'active', backendType: 'tmux', cliSessionId: 'native-1', cliId: 'antigravity' };
     const ds = makeDs({ session });
     handleCotThinkingUpdate(ds, upd([think('正在读取验收样例。')]));

@@ -2741,12 +2741,13 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    *  `thinking` blocks. Default ON (absent/undefined = show); explicit false
    *  hides `thinking` while keeping mid-turn `text` narration and tool calls. */
   cotShowThinking?: boolean;
-  /** Use Antigravity for Simplified Chinese summaries in its native Feishu task panel. */
-  antigravityCotChinese?: boolean;
-  /** Native executable for the translator when the interactive launcher needs the host home. */
-  antigravityCotCliPath?: string;
-  /** Optional Antigravity model used only for native progress translation. */
-  antigravityCotModel?: string;
+  /** Summarize English thinking and mid-turn narration into Simplified Chinese
+   *  inside the native Feishu CoT panel, using the bot's own CLI. */
+  cotTranslate?: boolean;
+  /** Optional native executable absolute path used only for CoT translation. */
+  cotTranslateCliPath?: string;
+  /** Optional model slug used only for CoT progress translation. */
+  cotTranslateModel?: string;
   /** Legacy tool-output preference; false still suppresses result bodies. */
   thinkingCardToolResult?: boolean;
   /** Show tool-call nodes in unified reply cards. Default on; false keeps thinking text. */
@@ -5484,8 +5485,12 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       : undefined;
 
     const normalizedReplyStyle = normalizeReplyStyleConfig(entry.replyStyle);
-    const antigravityCotCliPath = typeof entry.antigravityCotCliPath === 'string' ? entry.antigravityCotCliPath.trim() : '';
-    const antigravityCotModel = typeof entry.antigravityCotModel === 'string' ? entry.antigravityCotModel.trim() : '';
+    const cotTranslateCliPath = typeof entry.cotTranslateCliPath === 'string'
+      ? entry.cotTranslateCliPath.trim()
+      : (typeof entry.antigravityCotCliPath === 'string' ? entry.antigravityCotCliPath.trim() : '');
+    const cotTranslateModel = typeof entry.cotTranslateModel === 'string'
+      ? entry.cotTranslateModel.trim()
+      : (typeof entry.antigravityCotModel === 'string' ? entry.antigravityCotModel.trim() : '');
     for (const warning of normalizedReplyStyle.warnings) {
       logger.warn(`[bot-registry:${entry.larkAppId}] ${warning}`);
     }
@@ -6017,9 +6022,9 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // Retired final-only preference must not opt into an extra terminal card.
       disableStreamingCard: entry.disableStreamingCard === true || entry.replyCardMode === 'final-only' || undefined,
       replyCardMode: entry.replyCardMode === 'unified' || entry.replyCardMode === 'final-only' ? 'unified' : undefined,
-      antigravityCotChinese: entry.antigravityCotChinese === true || undefined,
-      antigravityCotCliPath: isAbsolute(antigravityCotCliPath) && !antigravityCotCliPath.includes('\0') ? antigravityCotCliPath : undefined,
-      antigravityCotModel: MODEL_SLUG_PATTERN.test(antigravityCotModel) ? antigravityCotModel : undefined,
+      cotTranslate: entry.cotTranslate === true || entry.antigravityCotChinese === true || undefined,
+      cotTranslateCliPath: isAbsolute(cotTranslateCliPath) && !cotTranslateCliPath.includes('\0') ? cotTranslateCliPath : undefined,
+      cotTranslateModel: MODEL_SLUG_PATTERN.test(cotTranslateModel) ? cotTranslateModel : undefined,
       thinkingCardToolResult: entry.thinkingCardToolResult === false ? false : undefined,
       replyCardShowTools: entry.replyCardShowTools === false ? false : undefined,
       settledReplyCardProcess: normalizeSettledReplyCardProcess(entry.settledReplyCardProcess),

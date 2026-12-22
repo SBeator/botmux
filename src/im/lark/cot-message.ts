@@ -70,8 +70,14 @@ import { prepareLocalAddressContent, sanitizeLocalAddressText } from './local-ad
 import { localAddressContextForBot } from './local-address-context.js';
 import type { CotEntry, WorkerToDaemon } from '../../types.js';
 import type { DaemonSession } from '../../core/types.js';
-import { eligibleProgressText, translateAntigravityProgress } from '../../services/antigravity-progress-zh.js';
+import { eligibleProgressText, supportsCotProgressTranslation, translateCotProgress } from '../../services/cot-progress-zh.js';
 import { oneShotTitleAllowed } from '../../services/session-group-title.js';
+
+const MAX_CHINESE_PROGRESS_ATTEMPTS = 12;
+/** Short grace window so a fast 1-step turn (thinking -> immediate final/silent
+ *  end) can still finish its first in-flight translation before closing the CoT
+ *  bubble. Never blocks the final reply; cancelled immediately on supersede/abort. */
+const CHINESE_PROGRESS_FINISH_GRACE_MS = 8_000;
 
 /** Bounds every CoT HTTP call so a hung endpoint can't pin the pump. */
 const COT_REQUEST_TIMEOUT_MS = 15_000;
@@ -111,6 +117,8 @@ interface ChineseProgress {
   request?: AbortController;
   ready?: string;
   hasText?: boolean;
+  finishGraceTimer?: ReturnType<typeof setTimeout>;
+  finishGraceExpired?: boolean;
 }
 
 interface CotState {
@@ -1590,10 +1598,15 @@ function thinkingPlaceholderEvents(ds: DaemonSession, state: CotState): CotEvent
   return events;
 }
 
+function effectiveCotCliId(ds: DaemonSession): string | undefined {
+  const cfg = getBot(ds.larkAppId).config;
+  return ds.initConfig?.cliId ?? ds.session.cliId ?? cfg.cliId;
+}
+
 function chineseProgressAllowed(ds: DaemonSession): boolean {
   const cfg = getBot(ds.larkAppId).config;
-  return cfg.antigravityCotChinese === true && cfg.cliId === 'antigravity' && localeForBot(ds.larkAppId) === 'zh'
-    && (ds.initConfig?.cliId ?? ds.session.cliId ?? cfg.cliId) === 'antigravity'
+  return cfg.cotTranslate === true && localeForBot(ds.larkAppId) === 'zh'
+    && supportsCotProgressTranslation(effectiveCotCliId(ds))
     && cotThinkingEnabled(ds);
 }
 
@@ -1601,32 +1614,63 @@ function chineseProgressFor(ds: DaemonSession): ChineseProgress | undefined {
   return chineseProgressAllowed(ds) ? { paragraphs: [], attempts: 0 } : undefined;
 }
 
+function clearChineseProgressGraceTimer(zh: ChineseProgress): void {
+  if (zh.finishGraceTimer) {
+    clearTimeout(zh.finishGraceTimer);
+    zh.finishGraceTimer = undefined;
+  }
+}
+
 function stopChineseProgress(state: CotState): void {
   const zh = state.chineseProgress;
   if (!zh) return;
+  clearChineseProgressGraceTimer(zh);
   zh.request?.abort();
   zh.ready = undefined;
   zh.paragraphs.length = 0;
 }
 
-function canTranslateProgress(ds: DaemonSession, state: CotState): boolean {
-  return states.get(ds) === state && !state.finishStatus && !state.settled && !state.disabled
+function canTranslateProgress(ds: DaemonSession, state: CotState, allowFinishGrace = false): boolean {
+  const finishOk = !state.finishStatus
+    || (allowFinishGrace && state.finishStatus === 'done' && !state.chineseProgress?.finishGraceExpired);
+  return states.get(ds) === state && finishOk && !state.settled && !state.disabled
     && !state.pausedForRestore && state.owns?.() !== false
     && (!state.recovery || recoveryIdentityMatches(ds, state.recovery))
     && cotEnabled(ds, state.beforeReply ? 'unified' : 'legacy') && chineseProgressAllowed(ds);
 }
 
-function queueChineseProgress(ds: DaemonSession, state: CotState): void {
+function waitingForInitialChineseTranslation(state: CotState): boolean {
   const zh = state.chineseProgress;
-  if (!zh?.paragraphs.length || zh.request || zh.ready || zh.attempts >= 4
-    || !canTranslateProgress(ds, state)) return;
+  return state.finishStatus === 'done' && !!zh && !zh.hasText && !zh.finishGraceExpired
+    && (!!zh.request || zh.paragraphs.length > 0);
+}
+
+function armChineseProgressFinishGrace(ds: DaemonSession, state: CotState): void {
+  const zh = state.chineseProgress;
+  if (!zh || zh.finishGraceTimer || zh.finishGraceExpired) return;
+  zh.finishGraceTimer = setTimeout(() => {
+    zh.finishGraceTimer = undefined;
+    zh.finishGraceExpired = true;
+    stopChineseProgress(state);
+    if (!state.settled && !state.disabled) void pump(ds, state);
+  }, CHINESE_PROGRESS_FINISH_GRACE_MS);
+  zh.finishGraceTimer.unref?.();
+}
+
+function queueChineseProgress(ds: DaemonSession, state: CotState, allowFinishGrace = false): void {
+  const zh = state.chineseProgress;
+  if (!zh?.paragraphs.length || zh.request || zh.ready || zh.attempts >= MAX_CHINESE_PROGRESS_ATTEMPTS
+    || !canTranslateProgress(ds, state, allowFinishGrace)) return;
   const cfg = getBot(ds.larkAppId).config;
-  if (!oneShotTitleAllowed(cfg) || ds.initConfig?.readIsolation || cfg.env?.HOME
+  const cliId = effectiveCotCliId(ds);
+  if (!cliId || !oneShotTitleAllowed(cfg) || ds.initConfig?.readIsolation || cfg.env?.HOME
     || (ds.session.sandbox && ds.session.sandbox !== 'off')) return;
   const signal = new AbortController();
-  const pending = translateAntigravityProgress([...zh.paragraphs], {
-    executable: cfg.antigravityCotCliPath ?? cfg.cliPathOverride,
-    model: cfg.antigravityCotModel ?? cfg.model,
+  const pending = translateCotProgress(cliId, [...zh.paragraphs], {
+    executable: cfg.cotTranslateCliPath ?? cfg.cliPathOverride,
+    model: cfg.cotTranslateModel ?? cfg.model,
+    cliConfigDir: cfg.cliConfigDir,
+    env: cfg.env,
     signal: signal.signal,
   });
   if (!pending) return;
@@ -1634,12 +1678,16 @@ function queueChineseProgress(ds: DaemonSession, state: CotState): void {
   zh.attempts++;
   zh.paragraphs.length = 0;
   void pending.then(text => {
-    if (signal.signal.aborted || !canTranslateProgress(ds, state)) return;
+    if (signal.signal.aborted || !canTranslateProgress(ds, state, true)) return;
     if (text) zh.ready = text;
   }).finally(() => {
     zh.request = undefined;
     if (zh.ready) void pump(ds, state);
-    else if (zh.paragraphs.length) queueChineseProgress(ds, state);
+    else if (state.finishStatus === 'done') {
+      clearChineseProgressGraceTimer(zh);
+      zh.finishGraceExpired = true;
+      void pump(ds, state);
+    } else if (zh.paragraphs.length) queueChineseProgress(ds, state);
   });
 }
 
@@ -1656,7 +1704,7 @@ function chineseProgressContent(ds: DaemonSession, state: CotState, progress: Ch
 }
 
 /** AG-UI events for one CoT entry:
- *  - Opt-in Antigravity Chinese mode appends both kinds of progress to one reasoning message.
+ *  - Opt-in Chinese progress translation appends both kinds of progress to one reasoning message.
  *  - `thinking` → folded reasoning message (REASONING_START + REASONING_MESSAGE_*),
  *    omitted completely when `cotShowThinking` is false;
  *  - `text` → exposed assistant message (TEXT_MESSAGE_*, closing any open
@@ -1746,14 +1794,14 @@ function entryEvents(ds: DaemonSession, state: CotState, entry: CotEntry, index:
     // structured args only contribute path-like fields (never `code`/comment
     // text); empty/non-JSON args (legacy bare strings or a transcript-provided
     // full subject) keep the full-subject extension behaviour.
-    const lang = zh ? undefined : resultLanguage(entry.name, languagePathForEntry(entry));
+    const lang = resultLanguage(entry.name, languagePathForEntry(entry));
     if (lang) {
       if (!state.resultLanguages) state.resultLanguages = new Map();
       state.resultLanguages.set(entry.id, lang);
     } else {
       state.resultLanguages?.delete(entry.id);
     }
-    const script = !zh && isCodemodeToolName(entry.name) ? extractCodemodeScript(entry.args) : undefined;
+    const script = isCodemodeToolName(entry.name) ? extractCodemodeScript(entry.args) : undefined;
     if (script) {
       if (!state.toolCallScripts) state.toolCallScripts = new Map();
       state.toolCallScripts.set(entry.id, script);
@@ -1766,19 +1814,17 @@ function entryEvents(ds: DaemonSession, state: CotState, entry: CotEntry, index:
       ev('TOOL_CALL_START', {
         toolCallId: entry.id,
         icon: meta.icon,
-        title: zh
-          ? (meta.labelKey === 'cot.tool.default' ? '调用工具' : t(meta.labelKey, undefined, 'zh'))
-          : toolTitle(ds, entry, meta.labelKey, subject.display),
-        toolCallName: zh ? '工具' : entry.name,
+        title: toolTitle(ds, entry, meta.labelKey, subject.display),
+        toolCallName: entry.name,
         ...parentField,
       }, state),
-      ...(zh ? [] : toolCallArgsEvents(entry.id, entry.args, parentMessageId, state)),
+      ...toolCallArgsEvents(entry.id, entry.args, parentMessageId, state),
       ev('TOOL_CALL_END', { toolCallId: entry.id, ...parentField }, state),
     ];
   }
   // TOOL_CALL_RESULT settles the tool node. Empty results still need a compact
   // completion marker so the Feishu renderer does not leave the node spinning.
-  const showToolResult = !zh && cotToolResultEnabled(ds);
+  const showToolResult = cotToolResultEnabled(ds);
   const language = showToolResult && entry.result.length > 0 ? state.resultLanguages?.get(entry.id) : undefined;
   state.resultLanguages?.delete(entry.id);
   const script = showToolResult ? state.toolCallScripts?.get(entry.id) : undefined;
@@ -1918,21 +1964,29 @@ async function pump(ds: DaemonSession, state: CotState): Promise<void> {
         continue; // re-check for newer entries queued during the push
       }
       const zh = state.chineseProgress;
-      if (zh?.ready && !state.finishStatus) {
+      if (zh?.ready && (!state.finishStatus || state.finishStatus === 'done')) {
         const summary = zh.ready;
         zh.ready = undefined;
-        if (!canTranslateProgress(ds, state)) continue;
+        if (!canTranslateProgress(ds, state, true)) continue;
         const events = chineseProgressContent(ds, state, zh, summary);
+        clearChineseProgressGraceTimer(zh);
         if (!recordCotOrphanMarker(ds, state) && state.recovery) throw new Error('CoT recovery checkpoint unavailable');
         await apiAppend(ds, state, events);
         const abandoned = stopUnownedCot(ds, state);
         if (abandoned) { await abandoned; break; }
         if (state.pausedForRestore) break;
-        logger.info(`[cot] sent Antigravity Chinese progress msg=${state.messageId}`);
-        queueChineseProgress(ds, state);
+        logger.info(`[cot] sent Chinese progress cli=${effectiveCotCliId(ds) ?? 'unknown'} msg=${state.messageId}`);
+        if (!state.finishStatus) queueChineseProgress(ds, state);
         continue;
       }
       if (state.finishStatus && !state.settled) {
+        if (waitingForInitialChineseTranslation(state)) {
+          if (zh && !zh.request && zh.paragraphs.length > 0) queueChineseProgress(ds, state, true);
+          if (zh?.request) {
+            armChineseProgressFinishGrace(ds, state);
+            break;
+          }
+        }
         stopChineseProgress(state);
         if (!checkpointCotTerminal(ds, state)) break;
         const terminalEvents: CotEvent[] = [];
@@ -2007,7 +2061,8 @@ async function pump(ds: DaemonSession, state: CotState): Promise<void> {
     // a state whose recovery identity has changed (the checkpoint helper also
     // refuses to arm a retry in that case); re-entering would recurse synchronously.
     const recoveryOwned = !state.recovery || recoveryIdentityMatches(ds, state.recovery);
-    if (recoveryOwned && !state.disabled && !state.pausedForRestore && !state.terminalCheckpointRetry && (state.pendingEntries !== undefined || state.chineseProgress?.ready || (state.finishStatus && !state.settled))) {
+    const readyToFinish = !!state.finishStatus && !state.settled && !waitingForInitialChineseTranslation(state);
+    if (recoveryOwned && !state.disabled && !state.pausedForRestore && !state.terminalCheckpointRetry && (state.pendingEntries !== undefined || state.chineseProgress?.ready || readyToFinish)) {
       void pump(ds, state);
     }
   }
@@ -2473,7 +2528,18 @@ export function finalizeCotMessage(
   if (state.recovery && !recoveryIdentityMatches(ds, state.recovery)) return false;
   if (state.settled) return true;
   if (!state.finishStatus) state.finishStatus = status === 'completed' ? 'done' : 'interrupted';
-  stopChineseProgress(state);
+  const zh = state.chineseProgress;
+  if (state.finishStatus === 'done' && zh && !zh.hasText && !zh.finishGraceExpired && (zh.request || zh.ready || zh.paragraphs.length > 0)) {
+    if (!zh.ready) armChineseProgressFinishGrace(ds, state);
+  } else if (state.finishStatus === 'done' && zh?.ready) {
+    // Keep the already-completed summary so pump flushes it before RUN_FINISHED,
+    // while stopping any superseded/queued work.
+    clearChineseProgressGraceTimer(zh);
+    zh.request?.abort();
+    zh.paragraphs.length = 0;
+  } else {
+    stopChineseProgress(state);
+  }
   state.pausedForRestore = false;
   if (!checkpointCotTerminal(ds, state)) return true;
   if (state.disabled) {
