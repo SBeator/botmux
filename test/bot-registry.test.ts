@@ -519,26 +519,21 @@ describe('parseBotConfigsFromText — brand', () => {
     }
   });
 
-  it('parses generic CoT translation settings and keeps legacy Antigravity aliases compatible', () => {
+  it('keeps Antigravity translation settings separate from the interactive launcher', () => {
     const interactive = '/opt/agy-manager';
     const native = '/opt/agy/current/agy';
-    const [generic, legacy, invalid, unset] = mod.parseBotConfigsFromText(JSON.stringify([
-      { larkAppId: 'cot-0', larkAppSecret: 's', cliId: 'claude-code', model: 'deepseek-v4.1-flash-1214',
-        cotTranslate: true, cotTranslateCliPath: ' /usr/local/bin/claude ', cotTranslateModel: ' deepseek-v4.1-flash-1214 ' },
+    const [valid, invalid, unset] = mod.parseBotConfigsFromText(JSON.stringify([
       { larkAppId: 'cot-1', larkAppSecret: 's', cliId: 'antigravity', cliPathOverride: interactive,
         antigravityCotChinese: true, antigravityCotCliPath: ` ${native} `, antigravityCotModel: ' gemini-4-neon-low ' },
       { larkAppId: 'cot-2', larkAppSecret: 's', cliId: 'antigravity',
-        cotTranslateCliPath: 'relative/agy', cotTranslateModel: '--help' },
+        antigravityCotCliPath: 'relative/agy', antigravityCotModel: '--help' },
       { larkAppId: 'cot-3', larkAppSecret: 's', cliId: 'antigravity' },
     ]));
-    expect(generic).toMatchObject({ cotTranslate: true, cotTranslateCliPath: '/usr/local/bin/claude',
-      cotTranslateModel: 'deepseek-v4.1-flash-1214' });
-    expect(legacy).toMatchObject({ cliPathOverride: interactive, cotTranslate: true,
-      cotTranslateCliPath: native, cotTranslateModel: 'gemini-4-neon-low' });
+    expect(valid).toMatchObject({ cliPathOverride: interactive, antigravityCotChinese: true,
+      antigravityCotCliPath: native, antigravityCotModel: 'gemini-4-neon-low' });
     for (const bot of [invalid, unset]) {
-      expect(bot.cotTranslate).toBeUndefined();
-      expect(bot.cotTranslateCliPath).toBeUndefined();
-      expect(bot.cotTranslateModel).toBeUndefined();
+      expect(bot.antigravityCotCliPath).toBeUndefined();
+      expect(bot.antigravityCotModel).toBeUndefined();
     }
   });
 
